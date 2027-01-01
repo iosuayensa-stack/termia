@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Termia</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,Segoe UI,Roboto,sans-serif;background:#10161d;color:#e8eef4;height:100vh;height:100dvh;display:flex;flex-direction:column}
+header{display:flex;gap:8px;align-items:center;padding:10px 16px;background:#17212b;flex-wrap:wrap}
+h1{font-size:20px;margin:0 auto 0 0;color:#ff9d45}
+button,select,input,textarea{font:inherit;border-radius:8px;border:1px solid #32475b;background:#1d2a37;color:inherit;padding:8px 12px}
+button{cursor:pointer}button.on{background:#ff9d45;color:#111;border-color:#ff9d45}
+#chat{flex:1;overflow:auto;padding:16px;max-width:900px;width:100%;margin:0 auto}
+.m{margin:10px 0;padding:12px 14px;border-radius:12px;white-space:pre-wrap;line-height:1.5;overflow-wrap:anywhere}
+.user{background:#24435c;margin-left:15%}.model{background:#1b2631;margin-right:5%}.err{background:#4a2020}
+pre{background:#0a0e13;padding:10px;overflow:auto;max-height:260px;border-radius:8px;white-space:pre}
+.tools button{font-size:13px;padding:4px 10px;margin:4px 6px 0 0}
+.src{font-size:13px;margin-top:8px}.src a{color:#8fc8ff;display:block}
+#bar{display:flex;gap:8px;padding:10px;max-width:900px;width:100%;margin:0 auto}
+#txt{flex:1;resize:none;min-width:0}
+footer{text-align:center;font-size:12px;opacity:.6;padding:4px}
+dialog{background:#17212b;color:inherit;border:1px solid #32475b;border-radius:12px;width:min(520px,92vw)}
+dialog label{display:block;margin:10px 0 4px}dialog input{width:100%}
+</style>
+</head>
+<body>
+<header>
+  <h1>🔥 Termia <small style="font-size:12px;opacity:.6">v3</small></h1>
+  <select id="mode" title="Modo">
+    <option value="charla">Charla técnica</option>
+    <option value="web">Actualidad (busca en Google)</option>
+  </select>
+  <button id="hands">Manos libres</button>
+  <button id="voz" class="on">Voz</button>
+  <button id="save">Guardar charla</button>
+  <button id="new">Nueva</button>
+  <button id="cfg">Ajustes</button>
+</header>
+<main id="chat"></main>
+<div id="bar">
+  <button id="mic" title="Hablar">🎤</button>
+  <textarea id="txt" rows="2" placeholder="Habla o escribe…"></textarea>
+  <button id="send">Enviar</button>
+</div>
+<footer>© Iosu Ayensa Garrido</footer>
+
+<dialog id="dlg">
+  <form method="dialog">
+    <label>Clave de API de Gemini (aistudio.google.com/apikey)</label>
+    <input id="key" type="password" autocomplete="off">
+    <label>Modelo para charla y simuladores</label>
+    <input id="m1">
+    <label>Modelo para actualidad</label>
+    <input id="m2">
+    <p style="font-size:13px;opacity:.7">La clave queda guardada en este navegador. No la dejes en un equipo compartido.</p>
+    <button>Guardar</button>
+  </form>
+</dialog>
+
+<script>
+const $ = id => document.getElementById(id);
+// Algunas vistas previas y visores no tienen voz: la app debe seguir funcionando por escrito
+const TTS = 'speechSynthesis' in window;
+const hush = () => { if (TTS) speechSynthesis.cancel(); };
+const store = {
+  get(k, d){ try { return JSON.parse(localStorage.getItem('termia_'+k)) ?? d } catch { return d } },
+  set(k, v){ try { localStorage.setItem('termia_'+k, JSON.stringify(v)) } catch {} }
+};
+let cfg = store.get('cfg', {key:'', m1:'gemini-4-hydrogen', m2:'gemini-2.5-flash-lite'});
+let hist = store.get('hist', []);
+let speakOn = true, hands = false, busy = false, listening = false;
+
+const SYSTEM = `Eres Termia, asistente técnico de un profesor de FP de Grado Superior en instalaciones térmicas, montaje y mantenimiento calorífico.
+Responde en español de España, de tú, con lenguaje técnico riguroso: hidráulica, fluidos, transmisión de calor, refrigeración, aerotermia, calderas y regulación.
+Cita normativa (RITE, UNE, EN, ISO, F-Gas) solo si estás seguro; si dudas de un dato, un apartado o un valor, dilo claramente. No inventes referencias ni manuales.
+En electricidad usa V (no U) para la tensión.
+No uses formato Markdown (ni asteriscos ni almohadillas), salvo bloques de código.
+En conversación sé breve y natural, porque se lee en voz alta; desarrolla a fondo cuando te lo pidan.
+Si te piden un simulador, entrega un único archivo HTML completo y autónomo dentro de un bloque \`\`\`html, con unidades, fórmulas visibles, hipótesis indicadas y pie "© Iosu Ayensa Garrido".`;
+
+function button(parent, label, fn){
+  const b = document.createElement('button'); b.type = 'button'; b.textContent = label; b.onclick = fn; parent.append(b);
+}
+function download(name, text){
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], {type:'text/plain;charset=utf-8'}));
+  a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function add(role, text, sources, suggest){
+  const d = document.createElement('div');
+  d.className = 'm ' + role;
+  text.split(/```/).forEach((part, i) => {
+    if (i % 2 === 0) { d.append(part); return; }
+    const lang = (part.match(/^\w*/) || [''])[0];
+    const code = part.replace(/^\w*\n/, '');
+    const pre = document.createElement('pre'); pre.textContent = code;
+    const t = document.createElement('div'); t.className = 'tools';
+    button(t, 'Copiar código', () => navigator.clipboard.writeText(code).catch(() => alert('No se pudo copiar')));
+    button(t, 'Descargar', () => download(lang === 'html' ? 'simulador.html' : 'codigo.txt', code));
+    d.append(pre, t);
+  });
+  if (sources && sources.length){
+    const s = document.createElement('div'); s.className = 'src'; s.append('Fuentes:');
+    sources.forEach(x => {
+      if (!/^https?:/.test(x.uri || '')) return;
+      const a = document.createElement('a');
+      a.href = x.uri; a.textContent = x.title || x.uri; a.target = '_blank'; a.rel = 'noopener';
+      s.append(a);
+    });
+    d.append(s);
+  }
+  if (suggest){
+    const f = document.createElement('iframe');
+    f.sandbox = 'allow-popups allow-popups-to-escape-sandbox';
+    f.srcdoc = '<base target="_blank">' + suggest;
+    f.style.cssText = 'width:100%;height:60px;border:0';
+    d.append(f);
+  }
+  $('chat').append(d);
+  $('chat').scrollTop = $('chat').scrollHeight;
+  return d;
+}
+
+async function ask(){
+  const q = $('txt').value.trim();
+  if (!q || busy) return;
+  if (!cfg.key){ openCfg(); return; }
+  busy = true; $('txt').value = ''; hush();
+  add('user', q);
+  const wait = add('model', 'Pensando…');
+  const web = $('mode').value === 'web';
+  const recent = hist.slice(-20).map(h => ({role:h.role, parts:[{text:h.text}]}));
+  const body = {
+    systemInstruction:{parts:[{text:SYSTEM + '\nFecha de hoy: ' + new Date().toLocaleDateString('es-ES')}]},
+    contents:[...recent, {role:'user', parts:[{text:q}]}]
+  };
+  if (web) body.tools = [{google_search:{}}];
+  const model = web ? cfg.m2 : cfg.m1;
+  // Menos razonamiento previo = menos espera (los Flash-Lite ya vienen al mínimo)
+  if (!web && /gemini-(4|3\.8|3\.6)/.test(model)) body.generationConfig = {thinkingConfig:{thinkingLevel:'low'}};
+  const ctrl = new AbortController(), t0 = Date.now();
+  const secs = () => Math.round((Date.now() - t0) / 1000);
+  const limit = setTimeout(() => ctrl.abort(), 150000);
+  const tick = setInterval(() => { wait.textContent = 'Pensando… ' + secs() + ' s (' + model + ')'; }, 1000);
+  try {
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method:'POST', signal:ctrl.signal, headers:{'Content-Type':'application/json', 'x-goog-api-key':cfg.key}, body:JSON.stringify(body)
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(r.status + ': ' + (j.error?.message || 'error de la API'));
+    const c = j.candidates?.[0];
+    const text = (c?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('').trim();
+    if (!text) throw new Error('Respuesta vacía (' + (c?.finishReason || 'sin motivo') + ')');
+    const g = c.groundingMetadata;
+    const sources = (g?.groundingChunks || []).map(x => x.web).filter(Boolean);
+    wait.remove();
+    let shown = text;
+    if (web && !sources.length) shown += '\n\n⚠️ Esta respuesta no trae fuentes: trátala como no verificada.';
+    add('model', shown + '\n\n⏱ ' + secs() + ' s · ' + model, sources, g?.searchEntryPoint?.renderedContent);
+    hist.push({role:'user', text:q}, {role:'model', text});
+    store.set('hist', hist.slice(-100));
+    busy = false;
+    speak(text);
+  } catch (e) {
+    wait.remove();
+    let msg = 'No ha funcionado. ' + (e.name === 'AbortError' ? 'Google no ha contestado en 150 segundos.' : e.name + ': ' + e.message);
+    msg += '\nModelo: ' + model;
+    if (web) msg += '\nSi habla de cuota, facturación o modelo no disponible, usa «Charla técnica».';
+    add('err', msg);
+    $('txt').value = q;
+    busy = false;
+    setHands(false);
+  } finally { clearTimeout(limit); clearInterval(tick); }
+}
+
+/* ---- Voz ---- */
+function speak(text){
+  if (!speakOn || !TTS) { if (hands) listen(); return; }
+  const clean = text.replace(/```[\s\S]*?```/g, ' Te dejo el código en pantalla. ')
+    .replace(/https?:\/\/\S+/g, '').replace(/[*#_`>|]/g, '');
+  // Frase a frase: Chrome corta las locuciones largas
+  const parts = clean.match(/(?:[^.!?\n]|[.](?=\d))+[.!?]*/g) || [clean];
+  const voice = speechSynthesis.getVoices().find(v => v.lang === 'es-ES');
+  parts.forEach((p, i) => {
+    const u = new SpeechSynthesisUtterance(p);
+    u.lang = 'es-ES'; if (voice) u.voice = voice;
+    if (i === parts.length - 1) u.onend = () => { if (hands) listen(); };
+    speechSynthesis.speak(u);
+  });
+}
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec, heard = '';
+if (SR){
+  rec = new SR(); rec.lang = 'es-ES'; rec.interimResults = true;
+  rec.onstart = () => { listening = true; heard = ''; $('mic').classList.add('on'); };
+  rec.onresult = e => {
+    heard = [...e.results].map(x => x[0].transcript).join('');
+    $('txt').value = heard;
+  };
+  rec.onerror = e => {
+    if (e.error !== 'no-speech' && e.error !== 'aborted'){ add('err', 'Micrófono: ' + e.error); setHands(false); }
+  };
+  rec.onend = () => {
+    listening = false; $('mic').classList.remove('on');
+    if (heard.trim()) ask();
+    else if (hands) setTimeout(() => { if (hands) listen(); }, 500);
+  };
+}
+function listen(){
+  if (!rec){ add('err', 'Este navegador no reconoce voz. Usa Chrome o Edge.'); hands = false; $('hands').classList.remove('on'); return; }
+  if (listening || busy) return;
+  hush();
+  try { rec.start(); } catch {}
+}
+function setHands(v){
+  hands = v; $('hands').classList.toggle('on', v);
+  if (!v && listening){ heard = ''; rec.abort(); }
+}
+function openCfg(){ $('key').value = cfg.key; $('m1').value = cfg.m1; $('m2').value = cfg.m2; $('dlg').showModal(); }
+
+$('mic').onclick = () => listening ? rec.stop() : listen();
+$('hands').onclick = () => { setHands(!hands); if (hands) listen(); else hush(); };
+$('voz').onclick = () => { speakOn = !speakOn; $('voz').classList.toggle('on', speakOn); if (!speakOn){ hush(); if (hands) listen(); } };
+$('send').onclick = ask;
+$('txt').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey){ e.preventDefault(); ask(); } };
+$('save').onclick = () => download('termia_charla.txt', hist.map(h => (h.role === 'user' ? 'YO: ' : 'TERMIA: ') + h.text).join('\n\n') + '\n\n© Iosu Ayensa Garrido');
+$('new').onclick = () => { if (confirm('¿Borrar la conversación?')){ hist = []; store.set('hist', hist); $('chat').replaceChildren(); hush(); } };
+$('cfg').onclick = openCfg;
+$('dlg').onclose = () => { cfg = {key:$('key').value.trim(), m1:$('m1').value.trim() || cfg.m1, m2:$('m2').value.trim() || cfg.m2}; store.set('cfg', cfg); };
+hist.forEach(h => add(h.role, h.text));
+if (!TTS || !SR) add('err', 'Aquí no hay voz completa (vista previa o visor de archivos). Puedes escribir. Para hablar, Termia tiene que abrirse en Chrome desde una dirección web segura.');
+if (!cfg.key) openCfg();
+</script>
+</body>
+</html>
